@@ -2,34 +2,136 @@
 import '../styles/global.css';
 import { marked } from 'marked';
 import { ClientRouter } from 'astro:transitions';
+import { formatCopyrightYearRange } from '../utils/copyright';
+import BetaSignup from '../components/BetaSignup.astro';
+
+const copyrightYears = formatCopyrightYearRange();
 
 const githubUsername = 'AndreaOsma';
 const githubApi = `https://api.github.com/users/${githubUsername}/repos?per_page=100&sort=updated`;
 const readmeUrl = `https://raw.githubusercontent.com/AndreaOsma/${githubUsername}/main/README.md`;
+const REPOS_PER_PAGE = 6;
+
+// Unauthenticated api.github.com calls are capped at 60/hour per source IP — easy to blow
+// through with N repos x (languages + release) calls, and the failure mode is the whole
+// projects section silently falling back to a "rate limited" message on a *static* build
+// (baked in until the next successful rebuild). An authenticated token raises that to
+// 5000/hour; GITHUB_TOKEN is optional on purpose so the site still works (just with less
+// headroom) if it's ever unset.
+const githubApiHeaders = {
+  Accept: 'application/vnd.github+json',
+  'User-Agent': 'andreaosma-portfolio',
+  ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {})
+};
+
+async function fetchPinnedRepoNames(username) {
+  try {
+    const res = await fetch(`https://github.com/${username}`, {
+      headers: { 'User-Agent': 'andreaosma-portfolio' },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const pinnedSection =
+      html.match(/js-pinned-items-reorder-list[\s\S]*?<\/ol>/)?.[0] ??
+      html.match(/Pinned[\s\S]*?js-pinned-items-reorder-container[\s\S]*?<\/ol>/)?.[0] ??
+      '';
+    const source = pinnedSection || html;
+    return [...source.matchAll(/class="repo"[^>]*>\s*([^<\s]+)/g)].map((m) => m[1]);
+  } catch {
+    return [];
+  }
+}
 
 let githubFeatured = [];
+let repoLanguages = [];
+let repoTotalPages = 1;
 let readmeHtml = '';
 
 try {
-  // Fetch Repos
-  const repoResponse = await fetch(githubApi, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'andreaosma-portfolio'
-    }
-  });
+  const [repoResponse, pinnedNames] = await Promise.all([
+    fetch(githubApi, { headers: githubApiHeaders, signal: AbortSignal.timeout(8000) }),
+    fetchPinnedRepoNames(githubUsername)
+  ]);
 
   if (repoResponse.ok) {
     const repos = await repoResponse.json();
-    githubFeatured = repos
-      .filter((repo) => !repo.fork)
-      .sort((a, b) => {
-        if (b.stargazers_count !== a.stargazers_count) {
-          return b.stargazers_count - a.stargazers_count;
+    githubFeatured = repos.filter((repo) => !repo.fork);
+
+    // Enrich with full language breakdown (+ keep topics from list API) and, if the repo
+    // has one, its latest GitHub release — most repos won't (landings, CTF configs, etc.),
+    // a 404 there just means no badge, not an error. Done *before* sorting: having a real
+    // release is the sort's top signal (see below), so it needs to be known already.
+    githubFeatured = await Promise.all(
+      githubFeatured.map(async (repo) => {
+        let languagesList = [];
+        try {
+          const langRes = await fetch(repo.languages_url, { headers: githubApiHeaders, signal: AbortSignal.timeout(8000) });
+          if (langRes.ok) {
+            const langs = await langRes.json();
+            languagesList = Object.entries(langs)
+              .sort((a, b) => b[1] - a[1])
+              .map(([name]) => name);
+          }
+        } catch {
+          /* keep fallback below */
         }
-        return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+        if (!languagesList.length && repo.language) languagesList = [repo.language];
+
+        let latestRelease = null;
+        try {
+          const relRes = await fetch(`https://api.github.com/repos/${githubUsername}/${repo.name}/releases/latest`, {
+            headers: githubApiHeaders,
+            signal: AbortSignal.timeout(8000)
+          });
+          if (relRes.ok) {
+            const rel = await relRes.json();
+            latestRelease = { tagName: rel.tag_name, url: rel.html_url };
+          }
+        } catch {
+          /* no release badge, keep going */
+        }
+
+        return {
+          ...repo,
+          languagesList,
+          topics: Array.isArray(repo.topics) ? repo.topics : [],
+          latestRelease
+        };
       })
-      .slice(0, 6);
+    );
+
+    // Real, shipped apps (they have a release) surface first — regardless of pin order,
+    // so a newly published app shows up without having to go re-pin it on GitHub every
+    // time. Pin order is still the tiebreaker among apps (and among non-apps).
+    githubFeatured.sort((a, b) => {
+      const aHasRelease = a.latestRelease ? 1 : 0;
+      const bHasRelease = b.latestRelease ? 1 : 0;
+      if (aHasRelease !== bHasRelease) return bHasRelease - aHasRelease;
+
+      const ai = pinnedNames.indexOf(a.name);
+      const bi = pinnedNames.indexOf(b.name);
+      const aPinned = ai !== -1;
+      const bPinned = bi !== -1;
+      if (aPinned && bPinned) return ai - bi;
+      if (aPinned) return -1;
+      if (bPinned) return 1;
+      if (b.stargazers_count !== a.stargazers_count) {
+        return b.stargazers_count - a.stargazers_count;
+      }
+      return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+    });
+
+    const languageCounts = new Map();
+    for (const repo of githubFeatured) {
+      for (const language of repo.languagesList) {
+        languageCounts.set(language, (languageCounts.get(language) || 0) + 1);
+      }
+    }
+    repoLanguages = [...languageCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([language]) => language);
+    repoTotalPages = Math.max(1, Math.ceil(githubFeatured.length / REPOS_PER_PAGE));
   }
 
   // Fetch README
@@ -48,33 +150,106 @@ try {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Andrea Osma | Portfolio</title>
-    <link id="dynamic-favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌙</text></svg>" />
+    <title>Andrea Osma Rafael — Portfolio</title>
+    <link rel="canonical" href="https://andreaosma.com/" />
+    <meta name="author" content="Andrea Osma Rafael" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Andrea Osma" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#0d0d0d" />
     <meta
       name="description"
-      content="Systems and Cybersecurity Engineer | DevSecOps | Cloud Security"
+      content="Andrea Osma Rafael — Ingeniera de sistemas, telecomunicación y ciberseguridad (DevSecOps) · piloto de ULM en formación."
     />
 
     <!-- Open Graph / Social Media -->
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Andrea Osma Rafael" />
+    <meta property="og:locale" content="es_ES" />
     <meta property="og:url" content="https://andreaosma.com/" />
-    <meta property="og:title" content="Andrea Osma | Portfolio" />
-    <meta property="og:description" content="Systems and Cybersecurity Engineer | DevSecOps | Cloud Security" />
+    <meta property="og:title" content="Andrea Osma Rafael — Portfolio" />
+    <meta property="og:description" content="Andrea Osma Rafael — Ingeniera de sistemas, telecomunicación y ciberseguridad (DevSecOps) · piloto de ULM en formación." />
     <meta property="og:image" content="https://andreaosma.com/og-image.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Andrea Osma Rafael — Portfolio" />
+    <meta name="twitter:description" content="Ingeniera de sistemas, telecomunicación y ciberseguridad (DevSecOps) · piloto de ULM en formación." />
+    <meta name="twitter:image" content="https://andreaosma.com/og-image.png" />
 
-    <!-- PWA -->
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <meta name="theme-color" content="#03060d" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <!-- Structured data (schema.org/Person): anchors "Andrea Osma Rafael" / "Andrea Osma"
+         as the entity behind this site, cross-linked to her profiles and projects. -->
+    <script type="application/ld+json" is:inline>
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "ProfilePage",
+            "@id": "https://andreaosma.com/#profilepage",
+            "url": "https://andreaosma.com",
+            "name": "Andrea Osma Rafael — Portfolio",
+            "inLanguage": "es",
+            "mainEntity": { "@id": "https://andreaosma.com/#person" }
+          },
+          {
+            "@type": "Person",
+            "@id": "https://andreaosma.com/#person",
+            "name": "Andrea Osma Rafael",
+            "alternateName": "Andrea Osma",
+            "url": "https://andreaosma.com",
+            "image": "https://andreaosma.com/og-image.png",
+            "jobTitle": "Systems & Cybersecurity Engineer",
+            "description": "Ingeniera de sistemas, telecomunicación y ciberseguridad (DevSecOps, infraestructura y sistemas de radio) y piloto de ULM en formación.",
+            "knowsAbout": [
+              "Ciberseguridad",
+              "DevSecOps",
+              "Ingeniería de telecomunicación",
+              "Sistemas de radio",
+              "Infraestructura y automatización (IaC)",
+              "Aviación",
+              "Ultraligeros (ULM)"
+            ],
+            "hasOccupation": [
+              { "@type": "Occupation", "name": "Ingeniera de sistemas y ciberseguridad" },
+              { "@type": "Occupation", "name": "Piloto de ULM en formación" }
+            ],
+            "sameAs": [
+              "https://github.com/AndreaOsma",
+              "https://linkedin.com/in/AndreaOsmaRafael",
+              "https://riffbase.org",
+              "https://soberan.app"
+            ]
+          },
+          {
+            "@type": "SoftwareApplication",
+            "name": "riffbase",
+            "url": "https://riffbase.org",
+            "applicationCategory": "MusicApplication",
+            "operatingSystem": "Web, Windows, macOS, Android, iOS",
+            "author": { "@id": "https://andreaosma.com/#person" }
+          },
+          {
+            "@type": "SoftwareApplication",
+            "name": "soberan",
+            "url": "https://soberan.app",
+            "applicationCategory": "FinanceApplication",
+            "operatingSystem": "Web, Windows, macOS, Android, iOS",
+            "author": { "@id": "https://andreaosma.com/#person" }
+          }
+        ]
+      }
+    </script>
 
     <ClientRouter />
 
     <script is:inline>
       (() => {
-        const savedTheme = localStorage.getItem('theme');
-        const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-        const initialTheme = savedTheme || (systemDark ? 'dark' : 'light');
-        document.documentElement.dataset.theme = initialTheme;
+        const saved = localStorage.getItem('theme') || 'auto';
+        const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.dataset.theme = saved === 'auto' ? (sysDark ? 'night' : 'day') : saved;
       })();
     </script>
   </head>
@@ -128,9 +303,11 @@ try {
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
           Terminal
         </button>
-        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Cambiar tema">
-          Modo noche
-        </button>
+        <div class="theme-selector" role="group" aria-label="Selector de tema">
+          <button class="theme-btn" data-theme-val="day" title="Modo Claro" aria-label="Modo claro">☀️</button>
+          <button class="theme-btn" data-theme-val="night" title="Modo Oscuro" aria-label="Modo oscuro">🌙</button>
+          <button class="theme-btn" data-theme-val="auto" title="Automático" aria-label="Tema automático">🌘</button>
+        </div>
       </div>
 
       <div class="bento-grid staggered-reveal">
@@ -144,14 +321,13 @@ try {
             Systems and Cybersecurity Engineer
           </p>
           
-          <div class="stack-pills">
-            <span class="pill active" data-filter="all">All</span>
-            <span class="pill" data-filter="Astro">Astro</span>
-            <span class="pill" data-filter="TypeScript">TypeScript</span>
-            <span class="pill" data-filter="NixOS">NixOS</span>
-            <span class="pill" data-filter="Docker">Docker</span>
-            <span class="pill" data-filter="Nomad">Nomad</span>
-            <span class="pill" data-filter="DevSecOps">DevSecOps</span>
+          <div class="stack-pills" role="group" aria-label="Filtrar por lenguaje">
+            <button type="button" class="pill active" data-filter="all">All</button>
+            {
+              repoLanguages.map((language) => (
+                <button type="button" class="pill" data-filter={language.toLowerCase()}>{language}</button>
+              ))
+            }
           </div>
 
           <div class="hero-bottom-row">
@@ -195,8 +371,39 @@ try {
         <!-- Proyectos Directos (GitHub Highlights) -->
         {
           githubFeatured.length > 0 ? (
-            githubFeatured.map((repo) => (
-              <article class="card bento-project project-card reveal-item" data-tags={`${repo.language} ${repo.name} ${repo.description}`.toLowerCase()}>
+            githubFeatured.map((repo, index) => (
+              <article
+                class:list={['card', 'bento-project', 'project-card', 'reveal-item', index >= REPOS_PER_PAGE && 'is-repo-hidden']}
+                data-languages={(repo.languagesList || []).map((l) => l.toLowerCase()).join(' ')}
+                data-topics={(repo.topics || []).map((t) => t.toLowerCase()).join(' ')}
+                data-tags={`${(repo.languagesList || []).join(' ')} ${(repo.topics || []).join(' ')} ${repo.name} ${repo.description || ''}`.toLowerCase()}
+              >
+                {(repo.homepage || repo.latestRelease) && (
+                  <div class="card-badges">
+                    {repo.homepage && (
+                      <a
+                        href={repo.homepage}
+                        target="_blank"
+                        rel="noreferrer"
+                        class="release-badge"
+                        title={`Sitio web: ${repo.homepage}`}
+                      >
+                        🌐
+                      </a>
+                    )}
+                    {repo.latestRelease && (
+                      <a
+                        href={repo.latestRelease.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        class="release-badge"
+                        title={`Última release: ${repo.latestRelease.tagName}`}
+                      >
+                        ⬇ {repo.latestRelease.tagName}
+                      </a>
+                    )}
+                  </div>
+                )}
                 <h4>
                   <a href={repo.html_url} target="_blank" rel="noreferrer">
                     {repo.name}
@@ -205,7 +412,18 @@ try {
                 <p>{repo.description || 'Repositorio público.'}</p>
                 <div class="repo-meta">
                   <span class="highlight">⭐ {repo.stargazers_count}</span>
-                  <span class="highlight-lang">{repo.language || 'Code'}</span>
+                  {
+                    (repo.languagesList || []).length > 0
+                      ? repo.languagesList.map((language) => (
+                          <span class="highlight-lang">{language}</span>
+                        ))
+                      : <span class="highlight-lang">Code</span>
+                  }
+                  {
+                    (repo.topics || []).map((topic) => (
+                      <span class="highlight-topic">{topic}</span>
+                    ))
+                  }
                 </div>
               </article>
             ))
@@ -222,11 +440,104 @@ try {
 
       </div>
 
+      {
+        githubFeatured.length > REPOS_PER_PAGE && (
+          <nav class="repo-pagination" id="repo-pagination" aria-label="Paginación de proyectos">
+            <button type="button" id="repo-prev" class="repo-page-btn" aria-label="Página anterior" disabled>←</button>
+            <span id="repo-page-label" class="repo-page-label">1 / {repoTotalPages}</span>
+            <button type="button" id="repo-next" class="repo-page-btn" aria-label="Página siguiente">→</button>
+          </nav>
+        )
+      }
+
+      <BetaSignup />
+
       <footer class="site-footer">
-        <small>© {new Date().getFullYear()} Andrea Osma</small>
+        <small>© {copyrightYears} Andrea Osma Rafael. Todos los derechos reservados.</small>
         <small>v1.8.8 • Built with Astro</small>
       </footer>
     </main>
+
+    <script is:inline>
+      // Repo pager runs on its own so a failure later in the big page script
+      // cannot leave repos stuck on page 1 of N.
+      (() => {
+        const REPOS_PER_PAGE = 6;
+        let repoPage = 0;
+        let bound = false;
+
+        const initRepoPager = () => {
+          const pills = document.querySelectorAll('.stack-pills .pill');
+          const projects = Array.from(document.querySelectorAll('.project-card'));
+          const pagination = document.getElementById('repo-pagination');
+          const prevBtn = document.getElementById('repo-prev');
+          const nextBtn = document.getElementById('repo-next');
+          const pageLabel = document.getElementById('repo-page-label');
+          if (!projects.length) return;
+
+          const getFilteredProjects = () => {
+            const active = document.querySelector('.stack-pills .pill.active');
+            const filter = (active?.dataset.filter || 'all').toLowerCase();
+            return projects.filter((project) => {
+              if (filter === 'all') return true;
+              const langs = (project.dataset.languages || '').split(/\s+/).filter(Boolean);
+              const topics = (project.dataset.topics || '').split(/\s+/).filter(Boolean);
+              return langs.includes(filter) || topics.includes(filter);
+            });
+          };
+
+          const renderRepoPage = () => {
+            const filtered = getFilteredProjects();
+            const totalPages = Math.max(1, Math.ceil(filtered.length / REPOS_PER_PAGE));
+            if (repoPage >= totalPages) repoPage = totalPages - 1;
+            if (repoPage < 0) repoPage = 0;
+            const start = repoPage * REPOS_PER_PAGE;
+            const end = start + REPOS_PER_PAGE;
+
+            projects.forEach((project) => project.classList.add('is-repo-hidden'));
+            filtered.forEach((project, index) => {
+              if (index >= start && index < end) project.classList.remove('is-repo-hidden');
+            });
+
+            if (pagination) {
+              pagination.hidden = filtered.length <= REPOS_PER_PAGE;
+              if (pageLabel) pageLabel.textContent = `${repoPage + 1} / ${totalPages}`;
+              if (prevBtn) prevBtn.disabled = repoPage === 0;
+              if (nextBtn) nextBtn.disabled = repoPage >= totalPages - 1;
+            }
+          };
+
+          if (!bound) {
+            pills.forEach((pill) => {
+              pill.addEventListener('click', () => {
+                pills.forEach((p) => p.classList.remove('active'));
+                pill.classList.add('active');
+                repoPage = 0;
+                renderRepoPage();
+              });
+            });
+            prevBtn?.addEventListener('click', () => {
+              repoPage -= 1;
+              renderRepoPage();
+            });
+            nextBtn?.addEventListener('click', () => {
+              repoPage += 1;
+              renderRepoPage();
+            });
+            bound = true;
+          }
+
+          renderRepoPage();
+        };
+
+        document.addEventListener('astro:page-load', initRepoPager);
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', initRepoPager, { once: true });
+        } else {
+          initRepoPager();
+        }
+      })();
+    </script>
 
     <script is:inline>
       document.addEventListener('astro:page-load', () => {
@@ -234,20 +545,32 @@ try {
         console.log("%c[SYSTEM] Unauthorized access attempt logged. flag{n1x0s_n0d3_s3cur3d}", "color: #ff5f56; font-weight: bold; background: #000; padding: 5px;");
 
         // --- THEME ---
-        const button = document.getElementById('theme-toggle');
-        const setLabel = (theme) => {
-          if (button) button.textContent = theme === 'dark' ? 'Modo día' : 'Modo noche';
+        let _themeMq = null;
+        const _onSysChange = () => {
+          const t = localStorage.getItem('theme') || 'auto';
+          if (t === 'auto' && _themeMq) {
+            document.documentElement.dataset.theme = _themeMq.matches ? 'night' : 'day';
+          }
         };
-        let currentTheme = document.documentElement.dataset.theme || 'dark';
-        setLabel(currentTheme);
-
-        const toggleTheme = () => {
-          currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
-          document.documentElement.dataset.theme = currentTheme;
-          localStorage.setItem('theme', currentTheme);
-          setLabel(currentTheme);
+        const setTheme = (theme) => {
+          if (_themeMq) { _themeMq.removeEventListener('change', _onSysChange); _themeMq = null; }
+          localStorage.setItem('theme', theme);
+          if (theme === 'auto') {
+            _themeMq = window.matchMedia('(prefers-color-scheme: dark)');
+            _themeMq.addEventListener('change', _onSysChange);
+            document.documentElement.dataset.theme = _themeMq.matches ? 'night' : 'day';
+          } else {
+            document.documentElement.dataset.theme = theme;
+          }
+          document.querySelectorAll('.theme-btn[data-theme-val]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.themeVal === theme);
+          });
         };
-        button?.addEventListener('click', toggleTheme);
+        const currentTheme = localStorage.getItem('theme') || 'auto';
+        setTheme(currentTheme);
+        document.querySelectorAll('.theme-btn[data-theme-val]').forEach((btn) => {
+          btn.addEventListener('click', () => setTheme(btn.dataset.themeVal));
+        });
 
         // --- KONAMI CODE ---
         let konamiIdx = 0;
@@ -318,19 +641,23 @@ try {
         let hasBooted = false;
         let commandHistory = JSON.parse(localStorage.getItem('term-history') || '[]');
         let historyIndex = -1;
-        const availableCommands = ['whoami', 'skills', 'code', 'matrix', 'gravity', 'arkanoid', 'tty', 'play', 'ls', 'cd', 'cat', 'submit', 'status', 'clear', 'exit', 'theme', 'github', 'linkedin', 'neofetch', 'help', 'chaos', 'legacy', 'tcpdump', 'sudo', 'ping', 'traceroute', 'listen'];
+        const availableCommands = ['whoami', 'skills', 'code', 'matrix', 'gravity', 'arkanoid', 'tty', 'play', 'ls', 'cd', 'cat', 'submit', 'status', 'clear', 'cls', 'exit', 'theme', 'github', 'linkedin', 'neofetch', 'help', 'chaos', 'legacy', 'tcpdump', 'sudo', 'ping', 'traceroute', 'listen', 'vim', 'vi', 'cowsay', 'hex', 'nmap', 'hashcat', 'whois', 'nomad', 'df', 'free', 'fortune', 'base64'];
 
         const vfs = {
-          '/': { type: 'dir', children: ['about/', 'projects/', 'skills/', 'secret.txt'] },
-          '/about/': { type: 'dir', children: ['bio.txt', 'goals.txt'] },
+          '/': { type: 'dir', children: ['about/', 'projects/', 'skills/', 'secret.txt', 'root/'] },
+          '/about/': { type: 'dir', children: ['bio.txt', 'goals.txt', 'shadow.txt', 'confidential.txt'] },
           '/about/bio.txt': { type: 'file', content: 'Andrea Osma - Systems and Cybersecurity Engineer.' },
           '/about/goals.txt': { type: 'file', content: 'Building secure systems and beautiful interfaces.' },
+          '/about/shadow.txt': { type: 'file', content: 'root:8d89e504c53c4805e2d67a9cfd7b7fa5\nHint: Use hashcat to decrypt this MD5 hash.' },
+          '/about/confidential.txt': { type: 'file', content: 'ZmxhZ3toaWRkM25fYjRzZTY0X3NlY3JldH0=\nHint: Use base64 -d to decode.' },
           '/projects/': { type: 'dir', children: ['CampusPilot.txt', 'Homelab.txt'] },
           '/projects/CampusPilot.txt': { type: 'file', content: 'Campus Pilot: Smart mobility for universities.' },
           '/projects/Homelab.txt': { type: 'file', content: 'Homelab: Personal data center with NixOS and Nomad.' },
           '/skills/': { type: 'dir', children: ['tech.txt'] },
           '/skills/tech.txt': { type: 'file', content: 'NixOS, Nomad, Docker, Astro, TypeScript, Cibersec.' },
-          '/secret.txt': { type: 'file', content: 'flag{w3lc0m3_t0_th3_m4tr1x}' }
+          '/secret.txt': { type: 'file', content: 'flag{w3lc0m3_t0_th3_m4tr1x}' },
+          '/root/': { type: 'dir', children: ['flag.txt'], restrictToRoot: true },
+          '/root/flag.txt': { type: 'file', content: 'flag{sh4d0w_p4ssw0rd_cr4ck3d}\nCongratulations, Architect. You escalated privileges successfully.', restrictToRoot: true }
         };
 
         let foundFlags = JSON.parse(localStorage.getItem('ctf-flags') || '[]');
@@ -338,7 +665,9 @@ try {
           'flag{w3lc0m3_t0_th3_m4tr1x}',
           'flag{n1x0s_n0d3_s3cur3d}',
           'flag{t0uch_1d_byp4ss_f41l3d}',
-          'flag{st4rm4n_w41t1ng_1n_th3_sky}'
+          'flag{st4rm4n_w41t1ng_1n_th3_sky}',
+          'flag{sh4d0w_p4ssw0rd_cr4ck3d}',
+          'flag{hidd3n_b4s364_s3cr3t}'
         ];
 
         const addTermLine = (text, type = '') => {
@@ -383,6 +712,12 @@ try {
           document.body.classList.toggle('tty-mode');
         });
 
+        // --- MUSIC PLAYER CLICK ---
+        document.querySelector('.music-player-mini')?.addEventListener('click', () => {
+          openTerminal();
+          executeCommand('play starman');
+        });
+
         window.addEventListener('keydown', (e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); termDialog.open ? closeTerminal() : openTerminal(); }
         });
@@ -413,6 +748,51 @@ try {
           termInput.placeholder = "Escritura bloqueada. Usa comandos de Vim.";
         };
 
+        const startMatrix = () => {
+          document.documentElement.dataset.theme = 'matrix'; addTermLine('Matrix mode engaged.', 'success');
+          const canvas = document.getElementById('matrix-canvas');
+          if (canvas) {
+            canvas.style.display = 'block'; const ctx = canvas.getContext('2d');
+            canvas.width = window.innerWidth; canvas.height = window.innerHeight;
+            const chars = 'ｦｧｨｩｪｫｬｭｮｯｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789'.split(''); const fontSize = 16; const cols = canvas.width/fontSize; const drops = [];
+            for(let x=0; x<cols; x++) drops[x] = 1;
+            const matrixInterval = setInterval(() => {
+              if (document.documentElement.dataset.theme !== 'matrix') { clearInterval(matrixInterval); canvas.style.display = 'none'; return; }
+              ctx.fillStyle = 'rgba(0,0,0,0.05)'; ctx.fillRect(0,0,canvas.width,canvas.height);
+              ctx.fillStyle = '#0F0'; ctx.font = fontSize + 'px monospace';
+              for(let i=0; i<drops.length; i++) {
+                ctx.fillText(chars[Math.floor(Math.random()*chars.length)], i*fontSize, drops[i]*fontSize);
+                if(drops[i]*fontSize > canvas.height && Math.random() > 0.975) drops[i] = 0;
+                drops[i]++;
+              }
+            }, 33);
+          }
+        };
+
+        const startListen = () => {
+          addTermLine('Requesting microphone access for signal analysis...', 'success');
+          navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
+            addTermLine('Surveillance mode active. Signal detected.', 'success');
+            const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            const analyser = audioCtx.createAnalyser();
+            const source = audioCtx.createMediaStreamSource(stream);
+            source.connect(analyser);
+            analyser.fftSize = 32;
+            const bufferLength = analyser.frequencyBinCount;
+            const dataArray = new Uint8Array(bufferLength);
+            const visualLine = addTermLine('Signal: ', 'success');
+            const draw = () => {
+              if (!termDialog.open) { stream.getTracks().forEach(t => t.stop()); return; }
+              analyser.getByteFrequencyData(dataArray);
+              let bars = '';
+              for(let i=0; i<8; i++) bars += '|'.repeat(dataArray[i]/32) + '.'.repeat(Math.max(0, 8 - dataArray[i]/32));
+              visualLine.innerHTML = `Signal: <span style="font-family:monospace">${bars}</span>`;
+              requestAnimationFrame(draw);
+            };
+            draw();
+          }).catch(() => addTermLine('Access denied.', 'error'));
+        };
+
         const playStarman = () => {
           try {
             const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -430,6 +810,7 @@ try {
             ];
             let time = ctx.currentTime;
             addTermLine('Synthesizing AUTHENTIC Starman (120 BPM)...', 'success');
+            addTermLine('There is a starman waiting in the sky... flag{st4rm4n_w41t1ng_1n_th3_sky}', 'success');
             score.forEach(n => {
               if (n.f > 0) {
                 [n.f, n.f * 1.003].forEach(freq => {
@@ -448,12 +829,100 @@ try {
           } catch(e) { addTermLine('Audio error.', 'error'); }
         };
 
+        const FORTUNES = [
+          "NixOS: El único sistema operativo donde romperlo es un arte reproducible.",
+          "Un hacker no busca vulnerabilidades; busca la verdad detrás del código.",
+          "La seguridad no es un producto, es un proceso. Y configurar bien el homelab es parte de ella.",
+          "Detrás de un gran clúster de Nomad siempre hay un sysadmin que no ha dormido.",
+          "En mi máquina funciona. Y gracias a Docker y Nix, en la tuya también.",
+          "Hay 10 tipos de personas en el mundo: las que entienden binario y las que no.",
+          "Configura tus llaves SSH antes de que otros configuren tus servidores.",
+          "Nomad es simple, Kubernetes es complejo, y bare metal es donde vive el alma.",
+          "Un log sin timestamps es como un mapa del tesoro sin brújula.",
+          "El puerto 2222 de Gitea es donde ocurre la magia secreta de esta infraestructura.",
+          "Buscando 'flag{...}'? Hay secretos más profundos en este servidor, si sabes dónde mirar."
+        ];
+
+        const getRandomFortune = () => {
+          return FORTUNES[Math.floor(Math.random() * FORTUNES.length)];
+        };
+
+        const renderCowsay = (m) => {
+          const cleanText = m.replace(/<[^>]*>/g, '').trim();
+          addTermLine(`<pre style="line-height:1"> ${'_'.repeat(cleanText.length + 2)}\n&lt; ${cleanText} &gt;\n ${'-'.repeat(cleanText.length + 2)}\n        \\   ^__^\n         \\  (oo)\\_______\n            (__)\\       )\\/\\\n                ||----w |\n                ||     ||</pre>`);
+        };
+
+        const getCommandOutput = (cmd, args) => {
+          if (cmd === 'whoami') return 'Andrea Osma - Systems & Cybersecurity Engineer';
+          if (cmd === 'skills') return 'Frontend, DevSecOps, Cloud Security, NixOS, Nomad, Docker, Cibersec.';
+          if (cmd === 'neofetch') return 'OS: AndreaOS 1.8.6\nKernel: 6.12.0-nixos\nCPU: i5-9400F\nRAM: 1.6GB / 48GB\nHost: andreaosma.com';
+          if (cmd === 'fortune') return getRandomFortune();
+          if (cmd === 'hex') {
+            const s = args.slice(1).join(' ') || 'AndreaOsma';
+            return `Hex: ${s.split('').map(c => c.charCodeAt(0).toString(16)).join(' ')}`;
+          }
+          if (cmd === 'df') {
+            return 'Filesystem      Size  Used  Avail Use% Mounted on\n/dev/nvme0n1p2  3.6T  1.2T   2.4T  33% /\nnone             16G     0    16G   0% /dev\ntmpfs            32G  4.2M    32G   1% /run';
+          }
+          if (cmd === 'free') {
+            return '               total        used        free      shared  buff/cache   available\nMem:           32145        8452       12431         420       11262       23272\nSwap:           8192         112        8080';
+          }
+          if (cmd === 'whois') {
+            const domain = args[1] || 'andreaosma.com';
+            return `Domain: ${domain}\nRegistrar: Gitea Homelab Registry\nName Server: NS1.ANDREAOSMA.COM\nDNSSEC: unsigned\nStatus: active (nixos node online)\nOwner: Andrea Osma`;
+          }
+          if (cmd === 'base64') {
+            const opt = args[1];
+            const data = args[2] || args[1];
+            if (!opt) return 'Usage: base64 [-d] [string | file]';
+            if (opt === '-d') {
+              if (!data) return 'Usage: base64 -d [string | file]';
+              let content = data;
+              const path = currentPath + data;
+              if (vfs[path] && vfs[path].type === 'file') {
+                if (vfs[path].restrictToRoot && !isRootMode) return 'Permission denied';
+                content = vfs[path].content.split('\n')[0];
+              }
+              try { return atob(content); } catch(e) { return 'Invalid base64 string'; }
+            } else {
+              let content = opt;
+              const path = currentPath + opt;
+              if (vfs[path] && vfs[path].type === 'file') {
+                if (vfs[path].restrictToRoot && !isRootMode) return 'Permission denied';
+                content = vfs[path].content;
+              }
+              return btoa(content);
+            }
+          }
+          return `Unknown command for pipe: ${cmd}`;
+        };
+
         const executeCommand = (input) => {
           const rawInput = input.trim();
           if (rawInput === '') return;
+
+          // --- PIPE OPERATOR SUPPORT ---
+          if (!isPasswordMode && rawInput.includes('|')) {
+            const parts = rawInput.split('|').map(s => s.trim());
+            const leftInput = parts[0];
+            const rightInput = parts[1];
+            if (rightInput.startsWith('cowsay')) {
+              const leftArgs = leftInput.split(' ');
+              const leftCmd = leftArgs[0].toLowerCase();
+              const output = getCommandOutput(leftCmd, leftArgs);
+              addTermLine(`<span class="term-prompt">${isRootMode ? 'root@osma:#' : 'andrea@osma:' + currentPath + '$'}</span> ${rawInput}`);
+              termInput.value = '';
+              renderCowsay(output);
+              return;
+            } else {
+              addTermLine('Only piping to | cowsay is supported.', 'error');
+              termInput.value = '';
+              return;
+            }
+          }
           
           if (isPasswordMode) {
-            if (rawInput === 'st4rm4n' || rawInput === 'root' || ALL_FLAGS.includes(rawInput)) {
+            if (rawInput === 'st4rm4n' || rawInput === 'nomad-admin' || rawInput === 'root' || ALL_FLAGS.includes(rawInput)) {
               isRootMode = true; isPasswordMode = false; termInput.type = "text";
               termPrompt.textContent = "root@osma:#"; termPrompt.style.color = "#ff5f56";
               termHeader.classList.add('root-mode');
@@ -461,7 +930,7 @@ try {
             } else {
               sudoAttempts++;
               if (sudoAttempts >= 3) {
-                addTermLine('SECURITY BREACH. ACCESS LOCKED.', 'error');
+                addTermLine('Touch ID bypass failed. SECURITY BREACH. ACCESS LOCKED. flag{t0uch_1d_byp4ss_f41l3d}', 'error');
                 document.body.classList.add('glitch-mode');
                 setTimeout(() => location.reload(), 4000);
               } else { addTermLine('Access Denied. Try again.', 'error'); }
@@ -494,8 +963,13 @@ try {
               '&nbsp;&nbsp;tty&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;- Switch to CLI-only mode',
               '&nbsp;&nbsp;ls, cd, cat&nbsp;- Navigate Virtual File System',
               '&nbsp;&nbsp;ping, traceroute&nbsp;- Network diagnostics',
-              '<br/><strong style="color:var(--accent)">General Info</strong>',
-              '&nbsp;&nbsp;whoami, skills, neofetch, theme, github, linkedin, code',
+              '&nbsp;&nbsp;nmap, hashcat, whois&nbsp;- Security utilities',
+              '<br/><strong style="color:var(--accent)">DevOps & Infrastructure</strong>',
+              '&nbsp;&nbsp;nomad status&nbsp;- View cluster job states',
+              '&nbsp;&nbsp;df, free&nbsp;&nbsp;&nbsp;&nbsp;- Storage & memory status',
+              '<br/><strong style="color:var(--accent)">General Info & Fun</strong>',
+              '&nbsp;&nbsp;whoami, skills, neofetch, theme, github, linkedin, code, fortune',
+              '&nbsp;&nbsp;cowsay [msg]&nbsp;- Talkative cow (supports pipes: cmd | cowsay)',
               '<br/><strong style="color:var(--accent)">Easter Eggs</strong>',
               '&nbsp;&nbsp;play starman, gravity, arkanoid, matrix, legacy, chaos, listen',
               '<br/><strong style="color:var(--accent)">CTF</strong>',
@@ -530,27 +1004,7 @@ try {
             ].forEach((hop, i) => setTimeout(() => addTermLine(hop), i * 300));
           }
           else if (cmd === 'listen') {
-             addTermLine('Requesting microphone access for signal analysis...', 'success');
-             navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
-               addTermLine('Surveillance mode active. Signal detected.', 'success');
-               const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-               const analyser = audioCtx.createAnalyser();
-               const source = audioCtx.createMediaStreamSource(stream);
-               source.connect(analyser);
-               analyser.fftSize = 32;
-               const bufferLength = analyser.frequencyBinCount;
-               const dataArray = new Uint8Array(bufferLength);
-               const visualLine = addTermLine('Signal: ', 'success');
-               const draw = () => {
-                 if (!termDialog.open) { stream.getTracks().forEach(t => t.stop()); return; }
-                 analyser.getByteFrequencyData(dataArray);
-                 let bars = '';
-                 for(let i=0; i<8; i++) bars += '|'.repeat(dataArray[i]/32) + '.'.repeat(Math.max(0, 8 - dataArray[i]/32));
-                 visualLine.innerHTML = `Signal: <span style="font-family:monospace">${bars}</span>`;
-                 requestAnimationFrame(draw);
-               };
-               draw();
-             }).catch(() => addTermLine('Access denied.', 'error'));
+             startListen();
           }
           else if (cmd === 'theme') { toggleTheme(); addTermLine('Theme toggled.'); }
           else if (cmd === 'github') { window.open('https://github.com/AndreaOsma', '_blank'); addTermLine('Opening GitHub...'); }
@@ -570,48 +1024,191 @@ try {
           }
           else if (cmd === 'cowsay') {
             const m = args.slice(1).join(' ') || 'Mooo!';
-            addTermLine(`<pre style="line-height:1"> ${'_'.repeat(m.length + 2)}\n< ${m} >\n ${'-'.repeat(m.length + 2)}\n        \\   ^__^\n         \\  (oo)\\_______\n            (__)\\       )\\/\\\n                ||----w |\n                ||     ||</pre>`);
+            renderCowsay(m);
           }
           else if (cmd === 'matrix') {
-            document.documentElement.dataset.theme = 'matrix'; addTermLine('Matrix mode engaged.', 'success');
-            const canvas = document.getElementById('matrix-canvas');
-            if (canvas) {
-              canvas.style.display = 'block'; const ctx = canvas.getContext('2d');
-              canvas.width = window.innerWidth; canvas.height = window.innerHeight;
-              const chars = 'ｦｧｨｩｪｫｬｭｮｯｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789'.split(''); const fontSize = 16; const cols = canvas.width/fontSize; const drops = [];
-              for(let x=0; x<cols; x++) drops[x] = 1;
-              setInterval(() => {
-                ctx.fillStyle = 'rgba(0,0,0,0.05)'; ctx.fillRect(0,0,canvas.width,canvas.height);
-                ctx.fillStyle = '#0F0'; ctx.font = fontSize + 'px monospace';
-                for(let i=0; i<drops.length; i++) {
-                  ctx.fillText(chars[Math.floor(Math.random()*chars.length)], i*fontSize, drops[i]*fontSize);
-                  if(drops[i]*fontSize > canvas.height && Math.random() > 0.975) drops[i] = 0;
-                  drops[i]++;
-                }
-              }, 33);
-            }
+            startMatrix();
           }
           else if (cmd === 'legacy') { document.documentElement.dataset.theme = 'legacy'; addTermLine('Legacy Mode active.'); }
           else if (cmd === 'tty') { document.body.classList.add('tty-mode'); addTermLine('TTY Mode.'); }
           else if (cmd === 'startx') { document.body.classList.remove('tty-mode'); }
-          else if (cmd === 'ls') { const e = vfs[currentPath]; if (e) addTermLine(e.children.join('  ')); }
+          else if (cmd === 'ls') {
+            const e = vfs[currentPath];
+            if (e) {
+              let childrenToShow = e.children.filter(child => {
+                const fullPath = currentPath + child;
+                return !(vfs[fullPath] && vfs[fullPath].restrictToRoot && !isRootMode);
+              });
+              addTermLine(childrenToShow.join('  '));
+            }
+          }
           else if (cmd === 'cd') {
-            const d = args[1]; if (!d || d === '/') currentPath = '/';
-            else if (d === '..') { if (currentPath !== '/') { const p = currentPath.split('/').filter(Boolean); p.pop(); currentPath = p.length ? '/' + p.join('/') + '/' : '/'; } }
-            else { const n = currentPath + (d.endsWith('/') ? d : d + '/'); if (vfs[n]) currentPath = n; else addTermLine(`No dir: ${d}`, 'error'); }
+            const d = args[1];
+            if (!d || d === '/') currentPath = '/';
+            else if (d === '..') {
+              if (currentPath !== '/') {
+                const p = currentPath.split('/').filter(Boolean);
+                p.pop();
+                currentPath = p.length ? '/' + p.join('/') + '/' : '/';
+              }
+            } else {
+              const n = currentPath + (d.endsWith('/') ? d : d + '/');
+              if (vfs[n]) {
+                if (vfs[n].restrictToRoot && !isRootMode) {
+                  addTermLine('Permission denied', 'error');
+                } else {
+                  currentPath = n;
+                }
+              } else {
+                addTermLine(`No dir: ${d}`, 'error');
+              }
+            }
           }
           else if (cmd === 'cat') {
-            const f = args[1]; const p = currentPath + (f || '');
-            if (vfs[p] && vfs[p].type === 'file') addTermLine(vfs[p].content); else addTermLine(`No file: ${f}`, 'error');
+            const f = args[1];
+            const p = currentPath + (f || '');
+            if (vfs[p] && vfs[p].type === 'file') {
+              if (vfs[p].restrictToRoot && !isRootMode) {
+                addTermLine('Permission denied', 'error');
+              } else {
+                addTermLine(vfs[p].content);
+              }
+            } else {
+              addTermLine(`No file: ${f}`, 'error');
+            }
           }
-          else if (cmd === 'play' && args[1] === 'starman') playStarman();
+          else if (cmd === 'play') {
+            const sub = args[1] ? args[1].toLowerCase() : '';
+            if (sub === 'starman') playStarman();
+            else if (sub === 'gravity') { addTermLine('Gravity on (ESC to restore)...'); loadGravity(); }
+            else if (sub === 'arkanoid') { addTermLine('Arkanoid on real cards (ESC to restore)...'); startArkanoid(); }
+            else if (sub === 'matrix') startMatrix();
+            else if (sub === 'legacy') { document.documentElement.dataset.theme = 'legacy'; addTermLine('Legacy Mode active.'); }
+            else if (sub === 'chaos') loadChaos();
+            else if (sub === 'listen') startListen();
+            else addTermLine('Usage: play [starman|gravity|arkanoid|matrix|legacy|chaos|listen]', 'error');
+          }
           else if (cmd === 'arkanoid') startArkanoid();
+          else if (cmd === 'gravity') loadGravity();
+          else if (cmd === 'chaos') loadChaos();
+          else if (cmd === 'vim' || cmd === 'vi') enterVim();
           else if (cmd === 'code') { fetch(window.location.href).then(r => r.text()).then(t => { sourceCode.textContent = t.slice(0,5000); sourceDialog.showModal(); }); }
           else if (cmd === 'submit') {
             const f = args[1]; if (ALL_FLAGS.includes(f)) { if (!foundFlags.includes(f)) { foundFlags.push(f); localStorage.setItem('ctf-flags', JSON.stringify(foundFlags)); addTermLine('FLAG VALIDATED.', 'success'); } } else addTermLine('Invalid.', 'error');
           }
           else if (cmd === 'status') addTermLine(`Flags: ${foundFlags.length}/${ALL_FLAGS.length}`);
-          else if (cmd === 'clear') termBody.innerHTML = '';
+          else if (cmd === 'fortune') {
+            addTermLine(getRandomFortune());
+          }
+          else if (cmd === 'whois') {
+            const domain = args[1] || 'andreaosma.com';
+            addTermLine(`<pre style="line-height:1.4">Domain: ${domain}\nRegistrar: Gitea Homelab Registry\nName Server: NS1.ANDREAOSMA.COM\nDNSSEC: unsigned\nStatus: active (nixos node online)\nOwner: Andrea Osma</pre>`);
+          }
+          else if (cmd === 'df') {
+            addTermLine('<pre style="line-height:1.4">Filesystem      Size  Used  Avail Use% Mounted on\n/dev/nvme0n1p2  3.6T  1.2T   2.4T  33% /\nnone             16G     0    16G   0% /dev\ntmpfs            32G  4.2M    32G   1% /run</pre>');
+          }
+          else if (cmd === 'free') {
+            addTermLine('<pre style="line-height:1.4">               total        used        free      shared  buff/cache   available\nMem:           32145        8452       12431         420       11262       23272\nSwap:           8192         112        8080</pre>');
+          }
+          else if (cmd === 'nomad') {
+            const sub = args[1] ? args[1].toLowerCase() : '';
+            if (sub === 'status') {
+              const targetJob = args[2];
+              if (targetJob) {
+                if (['andreaosma', 'riffbase', 'madamex-landing'].includes(targetJob.toLowerCase())) {
+                  addTermLine(`<pre style="line-height:1.4">Job: ${targetJob}\nNamespace: apps-public\nStatus: running\nType: service\n\nTask Groups:\nName     Desired  Running  Queued  Starting\nlanding  2        2        0       0</pre>`);
+                } else {
+                  addTermLine(`No job named "${targetJob}" found`, 'error');
+                }
+              } else {
+                addTermLine('<pre style="line-height:1.4">ID               Type     Priority  Status   Submit Time\nandreaosma       service  50        running  2026-05-28T22:00:00Z\nriffbase         service  50        running  2026-05-28T19:30:00Z\nmadamex-landing  service  50        running  2026-05-28T15:20:00Z</pre>');
+              }
+            } else {
+              addTermLine('Usage: nomad status [job_id]', 'error');
+            }
+          }
+          else if (cmd === 'nmap') {
+            const host = args[1] || 'zeus.homelab';
+            addTermLine(`Starting Nmap 7.93 ( https://nmap.org ) at ${new Date().toLocaleString()}...`);
+            let lines = [
+              `Nmap scan report for ${host} (192.168.1.62)`,
+              'Host is up (0.00045s latency).',
+              'PORT     STATE SERVICE',
+              '22/tcp   open  ssh',
+              '80/tcp   open  http (nginx)',
+              '443/tcp  open  https (nginx)',
+              '2222/tcp open  gitea-ssh',
+              '4646/tcp open  nomad-api',
+              '8500/tcp open  consul-api',
+              'Nmap done: 1 IP address (1 host up) scanned.'
+            ];
+            lines.forEach((l, idx) => {
+              setTimeout(() => addTermLine(l), idx * 250);
+            });
+          }
+          else if (cmd === 'hashcat') {
+            const hash = args[1];
+            if (!hash) {
+              addTermLine('Usage: hashcat [md5_hash]', 'error');
+            } else {
+              addTermLine('hashcat (v6.2.6) starting...');
+              addTermLine('Host: CPU i5-9400F GPU AMD RX 6600');
+              addTermLine('Dictionary: rockyou.txt (14344392 words)');
+              const progressLine = addTermLine('Progress: 0%', 'success');
+              let percent = 0;
+              const interval = setInterval(() => {
+                percent += 20;
+                progressLine.innerHTML = `Progress: [${'#'.repeat(percent/10)}${'.'.repeat(10 - percent/10)}] ${percent}%`;
+                if (percent >= 100) {
+                  clearInterval(interval);
+                  let cracked = 'pass123';
+                  if (hash === 'e10adc3949ba59abbe56e057f20f883e') cracked = '123456';
+                  else if (hash === '8d89e504c53c4805e2d67a9cfd7b7fa5') cracked = 'nomad-admin';
+                  else if (hash === 'flag{t0uch_1d_byp4ss_f41l3d}') cracked = 'touchid_bypass_key';
+                  addTermLine(`Status: Cracked (${cracked})`, 'success');
+                }
+              }, 200);
+            }
+          }
+          else if (cmd === 'base64') {
+            const opt = args[1];
+            const data = args[2] || args[1];
+            if (!opt) {
+              addTermLine('Usage: base64 [-d] [string | file]', 'error');
+            } else if (opt === '-d') {
+              if (!data) {
+                addTermLine('Usage: base64 -d [string | file]', 'error');
+              } else {
+                let contentToDecode = data;
+                const path = currentPath + data;
+                if (vfs[path] && vfs[path].type === 'file') {
+                  if (vfs[path].restrictToRoot && !isRootMode) {
+                    addTermLine('Permission denied', 'error');
+                    return;
+                  }
+                  contentToDecode = vfs[path].content.split('\n')[0];
+                }
+                try {
+                  const decoded = atob(contentToDecode);
+                  addTermLine(decoded);
+                } catch (e) {
+                  addTermLine('Invalid base64 string', 'error');
+                }
+              }
+            } else {
+              let contentToEncode = opt;
+              const path = currentPath + opt;
+              if (vfs[path] && vfs[path].type === 'file') {
+                if (vfs[path].restrictToRoot && !isRootMode) {
+                  addTermLine('Permission denied', 'error');
+                  return;
+                }
+                contentToEncode = vfs[path].content;
+              }
+              addTermLine(btoa(contentToEncode));
+            }
+          }
+          else if (cmd === 'clear' || cmd === 'cls') termBody.innerHTML = '';
           else if (cmd === 'exit') closeTerminal();
           else if (cmd !== '') addTermLine(`Unknown command: ${cmd}`, 'error');
         };
@@ -762,60 +1359,307 @@ try {
           s.onload = cb; document.head.appendChild(s);
         };
 
-        const startArkanoid = () => {
+        const withCardPhysics = (setup) => {
           loadMatter(() => {
+            if (window.__cardPhysicsActive) return;
+            window.__cardPhysicsActive = true;
             closeTerminal();
-            const { Engine, World, Bodies, Runner, Events } = Matter;
-            const engine = Engine.create(); engine.world.gravity.y = 0;
-            const cards = document.querySelectorAll('.card'); const bodies = [];
-            cards.forEach(el => {
-              const r = el.getBoundingClientRect();
-              const b = Bodies.rectangle(r.left + r.width/2, r.top + r.height/2, r.width, r.height, { isStatic: true, label: 'brick' });
-              el.style.position = 'fixed'; el.style.width = r.width + 'px'; el.style.height = r.height + 'px';
-              bodies.push({ el, body: b }); World.add(engine.world, b);
+
+            const MatterLib = Matter;
+            const { Engine, World, Bodies, Runner, Events } = MatterLib;
+            const engine = Engine.create();
+            const runner = Runner.create();
+            const cards = Array.from(document.querySelectorAll('.bento-grid > .card'));
+            const bodies = [];
+            const placeholders = [];
+            const extras = [];
+            let alive = true;
+            let raf = 0;
+            const prevOverflow = document.body.style.overflow;
+            document.body.style.overflow = 'hidden';
+
+            const hint = document.createElement('div');
+            hint.textContent = 'ESC para restaurar la web';
+            Object.assign(hint.style, {
+              position: 'fixed', top: '0.75rem', left: '50%', transform: 'translateX(-50%)',
+              zIndex: '40000', padding: '0.35rem 0.75rem', borderRadius: '999px',
+              background: 'var(--panel)', border: '1px solid var(--panel-border)',
+              color: 'var(--text-muted)', fontSize: '0.78rem', fontWeight: '600',
+              pointerEvents: 'none', backdropFilter: 'blur(8px)'
             });
-            const ball = Bodies.circle(window.innerWidth/2, window.innerHeight - 200, 10, { restitution: 1, friction: 0, frictionAir: 0, inertia: Infinity, label: 'ball' });
-            Matter.Body.setVelocity(ball, { x: 5, y: -5 });
-            const paddle = Bodies.rectangle(window.innerWidth/2, window.innerHeight - 50, 150, 20, { isStatic: true, label: 'paddle' });
-            World.add(engine.world, [ball, paddle]);
-            World.add(engine.world, [Bodies.rectangle(window.innerWidth/2, -10, window.innerWidth, 20, { isStatic: true }), Bodies.rectangle(-10, window.innerHeight/2, 20, window.innerHeight, { isStatic: true }), Bodies.rectangle(window.innerWidth + 10, window.innerHeight/2, 20, window.innerHeight, { isStatic: true })]);
-            Runner.run(engine);
-            window.addEventListener('mousemove', (e) => Matter.Body.setPosition(paddle, { x: e.clientX, y: window.innerHeight - 50 }));
-            Events.on(engine, 'collisionStart', (e) => {
-              e.pairs.forEach(pair => {
-                const brick = pair.bodyA.label === 'brick' ? pair.bodyA : (pair.bodyB.label === 'brick' ? pair.bodyB : null);
-                if (brick) { const bObj = bodies.find(b => b.body === brick); if (bObj) { bObj.el.style.display = 'none'; World.remove(engine.world, brick); } }
+            document.body.appendChild(hint);
+            extras.push(hint);
+
+            cards.forEach((el) => {
+              const r = el.getBoundingClientRect();
+              const snapshot = {
+                el,
+                cssText: el.style.cssText,
+                className: el.className
+              };
+              const ph = el.cloneNode(false);
+              ph.className = el.className;
+              ph.removeAttribute('id');
+              ph.setAttribute('aria-hidden', 'true');
+              ph.style.visibility = 'hidden';
+              ph.style.pointerEvents = 'none';
+              ph.style.opacity = '0';
+              el.parentNode.insertBefore(ph, el);
+              placeholders.push(ph);
+
+              el.style.position = 'fixed';
+              el.style.left = r.left + 'px';
+              el.style.top = r.top + 'px';
+              el.style.width = r.width + 'px';
+              el.style.height = r.height + 'px';
+              el.style.margin = '0';
+              el.style.zIndex = '35000';
+              el.style.transform = 'none';
+              el.style.animation = 'none';
+              el.style.opacity = '1';
+              el.classList.remove('is-repo-hidden');
+
+              bodies.push({
+                el,
+                snapshot,
+                width: r.width,
+                height: r.height,
+                body: null
               });
             });
+
+            const cleanups = [];
+            const stop = () => {
+              if (!alive) return;
+              alive = false;
+              cancelAnimationFrame(raf);
+              try { Runner.stop(runner); } catch (_) {}
+              try { Events.off(engine); } catch (_) {}
+              window.removeEventListener('keydown', onKey);
+              cleanups.forEach((fn) => { try { fn(); } catch (_) {} });
+              placeholders.forEach((ph) => ph.remove());
+              bodies.forEach(({ el, snapshot }) => {
+                el.style.cssText = snapshot.cssText;
+                el.className = snapshot.className;
+              });
+              extras.forEach((n) => n.remove());
+              document.body.style.overflow = prevOverflow;
+              window.__cardPhysicsActive = false;
+            };
+
+            const onKey = (e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                stop();
+              }
+            };
+            window.addEventListener('keydown', onKey);
+
+            const ctx = {
+              Matter: MatterLib,
+              engine,
+              runner,
+              World,
+              Bodies,
+              Events,
+              bodies,
+              extras,
+              stop,
+              alive: () => alive,
+              setRaf: (id) => { raf = id; },
+              onCleanup: (fn) => cleanups.push(fn)
+            };
+
+            setup(ctx);
+            Runner.run(runner, engine);
+          });
+        };
+
+        const startArkanoid = () => {
+          withCardPhysics((ctx) => {
+            const { Matter: M, engine, World, Bodies, Events, bodies, extras, stop, alive, setRaf, onCleanup } = ctx;
+            const { Body } = M;
+            engine.world.gravity.y = 0;
+
+            bodies.forEach((item) => {
+              const r = item.el.getBoundingClientRect();
+              item.body = Bodies.rectangle(
+                r.left + r.width / 2,
+                r.top + r.height / 2,
+                r.width,
+                r.height,
+                { isStatic: true, label: 'brick', chamfer: { radius: 12 } }
+              );
+              World.add(engine.world, item.body);
+            });
+
+            const ball = Bodies.circle(window.innerWidth / 2, window.innerHeight - 180, 10, {
+              restitution: 1, friction: 0, frictionAir: 0, inertia: Infinity, label: 'ball'
+            });
+            Body.setVelocity(ball, { x: 5.5, y: -5.5 });
+            const paddle = Bodies.rectangle(window.innerWidth / 2, window.innerHeight - 40, 160, 18, {
+              isStatic: true, label: 'paddle'
+            });
+            World.add(engine.world, [
+              ball,
+              paddle,
+              Bodies.rectangle(window.innerWidth / 2, -20, window.innerWidth, 40, { isStatic: true }),
+              Bodies.rectangle(-20, window.innerHeight / 2, 40, window.innerHeight, { isStatic: true }),
+              Bodies.rectangle(window.innerWidth + 20, window.innerHeight / 2, 40, window.innerHeight, { isStatic: true })
+            ]);
+
+            const ballEl = document.createElement('div');
+            Object.assign(ballEl.style, {
+              position: 'fixed', width: '20px', height: '20px', borderRadius: '50%',
+              background: 'var(--accent)', zIndex: '36000', pointerEvents: 'none',
+              boxShadow: '0 0 16px var(--glow-color)'
+            });
+            const paddleEl = document.createElement('div');
+            Object.assign(paddleEl.style, {
+              position: 'fixed', width: '160px', height: '18px', borderRadius: '10px',
+              background: '#fff', zIndex: '36000', pointerEvents: 'none'
+            });
+            document.body.appendChild(ballEl);
+            document.body.appendChild(paddleEl);
+            extras.push(ballEl, paddleEl);
+
+            const onMove = (e) => {
+              if (!alive()) return;
+              Body.setPosition(paddle, { x: e.clientX, y: window.innerHeight - 40 });
+            };
+            window.addEventListener('mousemove', onMove);
+            onCleanup(() => window.removeEventListener('mousemove', onMove));
+
+            Events.on(engine, 'collisionStart', (e) => {
+              e.pairs.forEach((pair) => {
+                const brick = pair.bodyA.label === 'brick' ? pair.bodyA : (pair.bodyB.label === 'brick' ? pair.bodyB : null);
+                if (!brick) return;
+                const item = bodies.find((b) => b.body === brick);
+                if (!item || item.broken) return;
+                item.broken = true;
+                item.el.style.visibility = 'hidden';
+                item.el.style.pointerEvents = 'none';
+                World.remove(engine.world, brick);
+              });
+            });
+
             (function rerender() {
-              bodies.forEach(({ el, body }) => { el.style.left = (body.position.x - el.offsetWidth/2) + 'px'; el.style.top = (body.position.y - el.offsetHeight/2) + 'px'; el.style.transform = `rotate(${body.angle}rad)`; });
-              ball.el = ball.el || (()=>{const d = document.createElement('div'); d.style.position='fixed'; d.style.width='20px'; d.style.height='20px'; d.style.background='var(--accent)'; d.style.borderRadius='50%'; d.style.zIndex='20000'; document.body.appendChild(d); return d;})();
-              ball.el.style.left = (ball.position.x - 10) + 'px'; ball.el.style.top = (ball.position.y - 10) + 'px';
-              paddle.el = paddle.el || (()=>{const d = document.createElement('div'); d.style.position='fixed'; d.style.width='150px'; d.style.height='20px'; d.style.background='#fff'; d.style.borderRadius='10px'; d.style.zIndex='20000'; document.body.appendChild(d); return d;})();
-              paddle.el.style.left = (paddle.position.x - 75) + 'px'; paddle.el.style.top = (paddle.position.y - 10) + 'px';
-              if (ball.position.y > window.innerHeight) Matter.Body.setPosition(ball, {x: window.innerWidth/2, y: window.innerHeight - 200});
-              requestAnimationFrame(rerender);
+              if (!alive()) return;
+              bodies.forEach(({ el, body, broken, width, height }) => {
+                if (broken || !body) return;
+                el.style.left = (body.position.x - width / 2) + 'px';
+                el.style.top = (body.position.y - height / 2) + 'px';
+                el.style.transform = `rotate(${body.angle}rad)`;
+              });
+              ballEl.style.left = (ball.position.x - 10) + 'px';
+              ballEl.style.top = (ball.position.y - 10) + 'px';
+              paddleEl.style.left = (paddle.position.x - 80) + 'px';
+              paddleEl.style.top = (paddle.position.y - 9) + 'px';
+              if (ball.position.y > window.innerHeight + 40) {
+                Body.setPosition(ball, { x: window.innerWidth / 2, y: window.innerHeight - 180 });
+                Body.setVelocity(ball, { x: (Math.random() > 0.5 ? 1 : -1) * 5.5, y: -5.5 });
+              }
+              if (bodies.every((b) => b.broken)) {
+                setTimeout(() => stop(), 450);
+                return;
+              }
+              setRaf(requestAnimationFrame(rerender));
             })();
           });
         };
 
         const loadGravity = () => {
-          loadMatter(() => {
-            closeTerminal();
-            const { Engine, World, Bodies, Runner, MouseConstraint, Mouse } = Matter;
-            const engine = Engine.create();
-            const cards = document.querySelectorAll('.card'); const bodies = [];
-            cards.forEach(el => {
-              const r = el.getBoundingClientRect();
-              const b = Bodies.rectangle(r.left + r.width/2, r.top + r.height/2, r.width, r.height);
-              el.style.position = 'fixed'; el.style.width = r.width + 'px'; el.style.height = r.height + 'px'; el.style.zIndex = '1000';
-              bodies.push({ el, body: b }); World.add(engine.world, b);
+          withCardPhysics((ctx) => {
+            const { Matter: M, engine, World, Bodies, bodies, extras, alive, setRaf, stop } = ctx;
+            const { Mouse, MouseConstraint } = M;
+            engine.world.gravity.y = 1;
+
+            bodies.forEach((item) => {
+              const r = item.el.getBoundingClientRect();
+              item.body = Bodies.rectangle(
+                r.left + r.width / 2,
+                r.top + r.height / 2,
+                r.width,
+                r.height,
+                { restitution: 0.35, friction: 0.15, density: 0.002, chamfer: { radius: 12 } }
+              );
+              World.add(engine.world, item.body);
             });
-            const ground = Bodies.rectangle(window.innerWidth/2, window.innerHeight + 50, window.innerWidth, 100, { isStatic: true });
-            World.add(engine.world, [ground, Bodies.rectangle(-50, window.innerHeight/2, 100, window.innerHeight, { isStatic: true }), Bodies.rectangle(window.innerWidth + 50, window.innerHeight/2, 100, window.innerHeight, { isStatic: true })]);
-            const mouseConstraint = MouseConstraint.create(engine, { mouse: Mouse.create(document.body), constraint: { stiffness: 0.2 } });
-            World.add(engine.world, mouseConstraint); Runner.run(engine);
-            (function rerender() { bodies.forEach(({ el, body }) => { el.style.left = (body.position.x - el.offsetWidth/2) + 'px'; el.style.top = (body.position.y - el.offsetHeight/2) + 'px'; el.style.transform = `rotate(${body.angle}rad)`; }); requestAnimationFrame(rerender); })();
+
+            const wallT = 80;
+            World.add(engine.world, [
+              Bodies.rectangle(window.innerWidth / 2, window.innerHeight + wallT / 2, window.innerWidth * 1.4, wallT, { isStatic: true }),
+              Bodies.rectangle(-wallT / 2, window.innerHeight / 2, wallT, window.innerHeight * 2, { isStatic: true }),
+              Bodies.rectangle(window.innerWidth + wallT / 2, window.innerHeight / 2, wallT, window.innerHeight * 2, { isStatic: true })
+            ]);
+
+            const mouse = Mouse.create(document.body);
+            mouse.element.removeEventListener('mousewheel', mouse.mousewheel);
+            mouse.element.removeEventListener('DOMMouseScroll', mouse.mousewheel);
+            const mouseConstraint = MouseConstraint.create(engine, {
+              mouse,
+              constraint: { stiffness: 0.15, render: { visible: false } }
+            });
+            World.add(engine.world, mouseConstraint);
+
+            (function rerender() {
+              if (!alive()) return;
+              bodies.forEach(({ el, body, width, height }) => {
+                el.style.left = (body.position.x - width / 2) + 'px';
+                el.style.top = (body.position.y - height / 2) + 'px';
+                el.style.transform = `rotate(${body.angle}rad)`;
+              });
+              setRaf(requestAnimationFrame(rerender));
+            })();
+          });
+        };
+
+        const loadChaos = () => {
+          withCardPhysics((ctx) => {
+            const { Matter: M, engine, World, Bodies, bodies, alive, setRaf } = ctx;
+            const { Body, Mouse, MouseConstraint } = M;
+            engine.world.gravity.y = 0;
+
+            bodies.forEach((item) => {
+              const r = item.el.getBoundingClientRect();
+              item.body = Bodies.rectangle(
+                r.left + r.width / 2,
+                r.top + r.height / 2,
+                r.width,
+                r.height,
+                { restitution: 1, friction: 0, frictionAir: 0, frictionStatic: 0, chamfer: { radius: 12 } }
+              );
+              const angle = Math.random() * Math.PI * 2;
+              const speed = 3.5 + Math.random() * 3.5;
+              Body.setVelocity(item.body, { x: Math.cos(angle) * speed, y: Math.sin(angle) * speed });
+              World.add(engine.world, item.body);
+            });
+
+            const wallT = 100;
+            World.add(engine.world, [
+              Bodies.rectangle(window.innerWidth / 2, -wallT / 2, window.innerWidth, wallT, { isStatic: true, restitution: 1, friction: 0 }),
+              Bodies.rectangle(window.innerWidth / 2, window.innerHeight + wallT / 2, window.innerWidth, wallT, { isStatic: true, restitution: 1, friction: 0 }),
+              Bodies.rectangle(-wallT / 2, window.innerHeight / 2, wallT, window.innerHeight, { isStatic: true, restitution: 1, friction: 0 }),
+              Bodies.rectangle(window.innerWidth + wallT / 2, window.innerHeight / 2, wallT, window.innerHeight, { isStatic: true, restitution: 1, friction: 0 })
+            ]);
+
+            const mouse = Mouse.create(document.body);
+            mouse.element.removeEventListener('mousewheel', mouse.mousewheel);
+            mouse.element.removeEventListener('DOMMouseScroll', mouse.mousewheel);
+            World.add(engine.world, MouseConstraint.create(engine, {
+              mouse,
+              constraint: { stiffness: 0.2, render: { visible: false } }
+            }));
+
+            (function rerender() {
+              if (!alive()) return;
+              bodies.forEach(({ el, body, width, height }) => {
+                el.style.left = (body.position.x - width / 2) + 'px';
+                el.style.top = (body.position.y - height / 2) + 'px';
+                el.style.transform = `rotate(${body.angle}rad)`;
+              });
+              setRaf(requestAnimationFrame(rerender));
+            })();
           });
         };
 
@@ -839,27 +1683,6 @@ try {
         // --- MOUSE GLOW ---
         const glow = document.querySelector('.glow-layer');
         document.addEventListener('mousemove', (e) => { if (glow) { glow.style.setProperty('--mouse-x', `${e.clientX}px`); glow.style.setProperty('--mouse-y', `${e.clientY}px`); } });
-
-        // --- FAVICON ---
-        const favicon = document.getElementById('dynamic-favicon');
-        if (favicon) {
-          favicon.href = `data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌙</text></svg>`;
-        }
-        
-        // --- PILL FILTERS ---
-        const pills = document.querySelectorAll('.pill');
-        const projects = document.querySelectorAll('.project-card');
-        pills.forEach(pill => {
-          pill.addEventListener('click', () => {
-            const filter = pill.dataset.filter.toLowerCase();
-            pills.forEach(p => p.classList.remove('active')); pill.classList.add('active');
-            projects.forEach(project => {
-              const tags = project.dataset.tags;
-              if (filter === 'all' || tags.includes(filter)) { project.style.display = 'flex'; project.style.opacity = '1'; }
-              else { project.style.display = 'none'; project.style.opacity = '0'; }
-            });
-          });
-        });
       });
     </script>
   </body>

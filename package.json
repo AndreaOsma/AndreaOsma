@@ -13,7 +13,11 @@
     "astro": "astro"
   },
   "dependencies": {
-    "astro": "^6.1.9",
+    "astro": "^7.2.8",
     "marked": "^18.0.3"
+  },
+  "overrides": {
+    "sharp": "^0.35.5",
+    "devalue": "^5.9.3"
   }
 }
