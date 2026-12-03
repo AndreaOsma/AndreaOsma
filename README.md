@@ -1,20 +1,16 @@
 # Andrea Osma
-## DevSecOps Engineer | Telecommunications Engineering Student | Terminal Enthusiast
+## Building my own infrastructure and the apps that run on it
 
-I build resilient infrastructure, automate security operations, and audit systems. If a task can be done in a web console, I usually prefer automating it from the terminal using native utilities.
+Telecommunications engineering student. I build everything declaratively and write down how it works.
 
-My background bridges the gap between low-level network architecture, cloud infrastructure, and offensive/defensive security in highly critical environments (including defense and government sectors).
+## What I'm building
+- **My platform:** two home servers and two VPS, fully declarative with **NixOS**, orchestrated with **Nomad, Consul and Vault**. Every deploy goes through a security gate (Trivy, Semgrep and TruffleHog) that blocks fixable high or critical vulnerabilities.
+- **[soberan.app](https://soberan.app):** personal finance built around the Spanish financial system.
+- **[riffbase.org](https://riffbase.org):** a collaborative workspace for bands to compose and rehearse.
+- **[My master's thesis](https://github.com/AndreaOsma/TFM_MasterCiberseguridad):** secrets management in declarative infrastructure.
 
-## What I'm running
-- **My own platform:** two home servers and two VPS, fully declarative with **NixOS**, orchestrated with **Nomad, Consul and Vault**.
-- **Security gate in CI:** Trivy, Semgrep and TruffleHog block any deploy with a fixable high or critical vulnerability.
-- **Apps in production:** [soberan.app](https://soberan.app) (personal finance) and [riffbase.org](https://riffbase.org) (collaborative workspace for bands).
-- **MSc in Cybersecurity:** my master's thesis on secrets management in declarative infrastructure is [here](https://github.com/AndreaOsma/TFM_MasterCiberseguridad).
+## Stack
+NixOS, Nomad, Consul, Vault, Terraform, Docker · Python (FastAPI), TypeScript (Vite, Astro), Bash.
 
-## Tech Stack
-- **Core OS & Scripting:** Linux, NixOS, Bash (pure, no-dependency scripting), Python.
-- **Infrastructure:** Nomad, Consul, Vault, Terraform, Docker. AWS and Ansible in previous roles.
-- **SecOps & Forensics:** DAST, SIEM/SOAR, Hardening, low-level data extraction.
-- **Networking:** L2/L3 Architecture, TCP/IP, IDS/IPS.
-
-Currently focused on DevSecOps, pursuing my degree in Telecommunications Engineering, and training as an ultralight (ULM) pilot.
+## Learning
+Radio systems and networks, and flying ultralights (ULM).
