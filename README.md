@@ -11,6 +11,3 @@ Telecommunications engineering student. I build everything declaratively and wri
 
 ## Stack
 NixOS, Nomad, Consul, Vault, Terraform, Docker · Python (FastAPI), TypeScript (Vite, Astro), Bash.
-
-## Learning
-Radio systems and networks, and flying ultralights (ULM).
